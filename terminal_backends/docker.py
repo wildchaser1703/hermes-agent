@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Optional
 
 from hermes_constants import get_hermes_home
+from tools.context import cap_tool_wait
 from terminal_backends.environment import BaseEnvironment, EnvironmentConnectionError, _SHELL_ENV_NAME_RE, get_sandbox_dir
 from terminal_backends.config import (
     _host_path_key, _is_windows_drive_path, cwd_follows_host_mount, home_profile_name,
@@ -1288,12 +1289,28 @@ class DockerEnvironment(BaseEnvironment):
         """Execute a command; if the container was removed out-of-band (idle reaper,
         docker prune, OOM, daemon restart) recreate it and retry once."""
         result = super().execute(command, cwd, **kwargs)
-        if (
-            result.get("returncode", 0) != 0
-            and self._is_container_gone(result.get("output", ""))
-            and self._persist_across_processes
-            and self._recreate_container()):
-            result = super().execute(command, cwd, **kwargs)
+        if (not result.get("returncode") or not self._is_container_gone(result.get("output", ""))
+                or not self._persist_across_processes):
+            return result
+
+        # Only the foreground terminal sets bounded_capture. Internal file and log reads
+        # use explicit timeouts too, but must keep their own recovery policy.
+        timeout = kwargs.get("timeout") if kwargs.get("bounded_capture") else None
+        if timeout and not cap_tool_wait(1):
+            return result
+        if not self._recreate_container():
+            return result
+        if not timeout:
+            return super().execute(command, cwd, **kwargs)
+
+        # Recovery can use up the allowance. Passing zero would restore the backend default.
+        kwargs["timeout"] = cap_tool_wait(timeout)
+        if not kwargs["timeout"]:
+            return {"output": "Run budget exhausted during container recovery. Command not retried.",
+                    "returncode": 124, "run_budget_timeout": True}
+        result = super().execute(command, cwd, **kwargs)
+        if kwargs["timeout"] < timeout and result.get("hermes_timed_out"):
+            result["run_budget_timeout"] = True
         return result
 
     @staticmethod

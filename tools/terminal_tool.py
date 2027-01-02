@@ -41,7 +41,7 @@ def _redact_terminal_error_text(value: Any) -> str:
 
 from agent.deadline import run_bounded_sync
 from agent.delegation_context import is_delegated_child_context
-from tools.context import acting_for_tid, hard_stop_pending
+from tools.context import acting_for_tid, cap_tool_wait, hard_stop_pending
 from tools.registry import tool_error
 from tools.user_device.routes import machine_shell_chain
 from terminal_backends.lifecycle import (
@@ -1124,7 +1124,7 @@ from tools.terminal_tool_guards import (
 )
 from tools.terminal_tool_background import _YIELDED_NOTE, spawn_background_process, yield_to_background_handler
 from tools.terminal_tool_result import (
-    _cwd_fallback_note, _error_json, _stopped_before_start, finalize_foreground_result, yielded_output,
+    _budget_exhausted, _cwd_fallback_note, _error_json, _stopped_before_start, finalize_foreground_result, yielded_output,
 )
 
 
@@ -1428,15 +1428,10 @@ def _plan_execution(
         raise _Rejected(tool_error(f"timeout must be a positive number of seconds (got {timeout})."))
     promoted = None
     if not background:
-        # An over-cap foreground timeout is a bounded job the caller wants to wait for (test suites,
-        # builds). Refusing it only bought a mechanical retry: 454 refusals in one run, every one
-        # re-sent lower/split/background. Promote to a tracked background process instead; the
-        # caller is told in the result. The `&`/nohup/server guidance below stays a refusal: those
-        # need the command itself rewritten, which the tool cannot do safely.
-        # The detachment guidance applies whether or not the call is promoted: a promoted `cmd &`
-        # would start a tracked shell that exits at once while its payload runs untracked.
-        # Exception: a lone TRAILING `&` is unambiguous (the caller asked for exactly what
-        # background=true does), so run it that way instead of spending a model turn on a resend.
+        # Refusing long foreground jobs triggered mechanical retries. Promote them to tracked
+        # background processes instead. Reject ambiguous detachment even on promotion: the
+        # tracked shell could exit and leave an untracked payload. A lone trailing `&` is
+        # unambiguous and maps directly to background=true.
         auto_bg = trailing_amp_background_command(command)
         if auto_bg is None:
             guidance = _foreground_background_guidance(command)
@@ -1486,11 +1481,15 @@ def _env_before_consent(plan: _ExecPlan, task_id: Optional[str]) -> Any:
         return _lookup_active_env(plan.effective_task_id, task_id, plan.backends)
 
 
-def _bounded_pre_exec_block(command: str, *, env: Any, plan: _ExecPlan, workdir: Optional[str], session_key: str) -> None:
+def _bounded_pre_exec_block(command: str, *, env: Any, plan: _ExecPlan, workdir: Optional[str],
+                            session_key: str, budgeted: bool) -> None:
     """:func:`_pre_exec_block` under the command's deadline (its psutil probe has wedged for an hour, #111922); no verdict
     fails CLOSED. ``env=None`` (a sandbox not started yet) is guarded through a cwd-only stand-in; /stop still reaches it."""
     env = SimpleNamespace(cwd=plan.cwd, host_cwd=plan.host_cwd) if env is None else env
-    timeout = max(plan.effective_timeout, _PRE_EXEC_GUARD_MIN_TIMEOUT_S)
+    allowed = max(plan.effective_timeout, _PRE_EXEC_GUARD_MIN_TIMEOUT_S)
+    timeout = cap_tool_wait(allowed) if budgeted else allowed
+    if timeout <= 0:
+        raise _Rejected(_budget_exhausted())
     token = acting_for_tid.set(threading.current_thread().ident)
     try:
         bounded = run_bounded_sync(lambda: _pre_exec_block(command, env=env, env_type=plan.env_type, cwd=plan.cwd,
@@ -1499,15 +1498,15 @@ def _bounded_pre_exec_block(command: str, *, env: Any, plan: _ExecPlan, workdir:
     finally:
         acting_for_tid.reset(token)
     if bounded.timed_out:
+        if budgeted and (timeout < allowed or not cap_tool_wait(1)):
+            raise _Rejected(_budget_exhausted())
         raise _Rejected(_error_json(f"Terminal pre-execution guard did not finish within {timeout}s (process-identity "
                                     "probe wedged); the command was not run. Retry the call.", status="error"))
 
 
 def _acquire_env(plan: _ExecPlan, task_id: Optional[str]) -> Any:
-    """Cached env for the task, else create it under the per-task creation lock.
+    """Recheck the task's cache under its creation lock so only one caller starts a sandbox.
 
-    Concurrent calls for the same task_id wait for the first sandbox instead
-    of each creating their own; the cache is re-checked under that lock.
     Raises :class:`_Rejected` with the ``"disabled"`` envelope when creation
     raises ImportError.
     """
@@ -1584,9 +1583,12 @@ def _run_foreground(
                 mounted_host=getattr(env, "host_cwd", None) or plan.host_cwd,
                 env=env,
             )
-            # bounded_capture: model-facing output keeps a head/tail window
-            # while streaming so a verbose command can't OOM the gateway;
-            # internal env.execute() consumers stay unbounded.
+            # Recheck after setup, approvals and each retry. Backends treat zero as the default.
+            if metered and plan.effective_timeout > 0:
+                effective_timeout = cap_tool_wait(plan.effective_timeout)
+                if effective_timeout == 0:
+                    return _budget_exhausted()
+            # Keep a head/tail window while streaming so verbose output can't OOM the gateway.
             # Only the session's inherited cwd may fall back (the result tells the model); a
             # ``workdir`` the model named is refused, or a typo would run ``rm -f ./*`` a level up.
             result = env.execute(
@@ -1595,6 +1597,8 @@ def _run_foreground(
                 **_yield_kwargs(command, env_type=env_type, cwd=command_cwd, effective_task_id=eff,
                                 task_id=task_id, session_key=session_key),
             )
+            if effective_timeout < plan.effective_timeout and result.get("hermes_timed_out"):
+                result["run_budget_timeout"] = True
             break
         except Exception as e:
             # A backend exception (e.g. an SSH connect timeout) never reached an exit status, so it
@@ -1604,6 +1608,8 @@ def _run_foreground(
             # Retry on transient errors
             if retry_count < max_retries:
                 wait_time = 2 ** (retry_count + 1)
+                if metered and cap_tool_wait(wait_time + 1) <= wait_time:
+                    return _error_json("Insufficient run budget to retry the command.", exit_code=124)
                 logger.warning("Execution error, retrying in %ds (attempt %d/%d) - Command: %s - Error: %s: %s - Task: %s, Backend: %s",
                                wait_time, retry_count + 1, max_retries, _safe_command_preview(command), type(e).__name__, e, eff, env_type)
                 time.sleep(wait_time)
@@ -1764,17 +1770,19 @@ def terminal_tool(
         with _call_in_flight(plan.effective_task_id, task_id), shell_state_scope(_shell_state_chain(task_id)):
             env_type, cwd, effective_task_id = plan.env_type, plan.cwd, plan.effective_task_id
 
-            # The turn's session key (approvals, process ownership), else the raw task_id where
-            # no session is bound.
+            # Use the turn's session key for approvals and process ownership, else the raw task_id.
             session_key = get_current_session_key(default="") or (task_id or "")
             cwd_key = session_cwd_key(task_id)
-            _bounded_pre_exec_block(command, env=env, plan=plan, workdir=workdir, session_key=cwd_key)
+            budgeted = not (_host_local or background or plan.promoted_from_foreground_timeout is not None)
+            _bounded_pre_exec_block(command, env=env, plan=plan, workdir=workdir, session_key=cwd_key, budgeted=budgeted)
             # Pre-exec security checks (floors + dangerous command detection);
             # force: the caller already vetted the command; the floor still runs.
             verdict = _run_approval_guards(command, env_type, plan.config, force=force)
-            if env is None:  # the stand-in had no backend to read a script the command names from; read it now
+            if env is None:  # Recheck after approval, before starting a sandbox to inspect the script.
+                if budgeted and not cap_tool_wait(1):
+                    raise _Rejected(_budget_exhausted())
                 env = _acquire_env(plan, task_id)
-                _bounded_pre_exec_block(command, env=env, plan=plan, workdir=workdir, session_key=cwd_key)
+                _bounded_pre_exec_block(command, env=env, plan=plan, workdir=workdir, session_key=cwd_key, budgeted=budgeted)
 
             pty_disabled = pty and _command_requires_pipe_stdin(command)
             if plan.promoted_from_foreground_timeout is not None:
@@ -1960,14 +1968,7 @@ def _handle_terminal(args, **kw):
 
 
 def _terminal_deadline_floor(args: dict) -> float | None:
-    """How long this call actually blocks the tool worker, so the executor's generic
-    deadline can be raised to clear it (see ToolEntry.deadline_floor).
-
-    A background spawn and an over-cap foreground timeout (promoted to background by
-    ``_build_exec_plan``) both return at once, so neither declares a floor. A foreground
-    call blocks for ``timeout or TERMINAL_TIMEOUT`` — which the schema tells the model to
-    set high, promising "Returns INSTANTLY when command finishes".
-    """
+    """Let foreground calls return their own result. Background spawns return at once."""
     if args.get("background"):
         return None
     requested = args.get("timeout")
@@ -1977,10 +1978,9 @@ def _terminal_deadline_floor(args: dict) -> float | None:
         requested = 0
     if requested > FOREGROUND_MAX_TIMEOUT:
         return None
-    if requested > 0:
-        return float(requested)
     try:
-        return float(_parse_env_var("TERMINAL_TIMEOUT", "180"))
+        timeout = requested if requested > 0 else _parse_env_var("TERMINAL_TIMEOUT", "180")
+        return float(cap_tool_wait(timeout))
     except ValueError:
         return None
 

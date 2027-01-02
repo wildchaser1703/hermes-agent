@@ -41,6 +41,7 @@ from session_rules.turns import coalesce_tool_call_id
 from agent.onboarding import observe_tool_result as observe_onboarding_result
 from agent import plugin_live_notes, session_worktrees
 from agent import turn_tool_tally
+from agent.tool_executor_deadline import with_run_budget
 from agent.lsp import deferred as lsp_deferred
 from agent.prompt_cache_scope import conversation_id
 from agent.inline_tool_executors import (
@@ -1623,6 +1624,7 @@ def _unfinished_tool_result(agent, ref: _ToolCallRef, *, timed_out: bool, timeou
     return function_result, tool_duration, effect_disposition
 
 
+@with_run_budget
 def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0, *, finalize: bool = True) -> None:
     """Execute tool calls concurrently; each result is durable as soon as it finishes and the
     transcript lists them in original call order (``agent.tool_batch_publication``).
@@ -1892,6 +1894,7 @@ def _publish_sequential_result(agent, messages: list, ref: _ToolCallRef, managed
     return True
 
 
+@with_run_budget
 def execute_tool_calls_sequential(agent, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0, *, finalize: bool = True, segment: Optional[tuple] = None) -> None:
     from agent.terminal_approval_batch import terminal_approval_batch, terminal_approval_runs
     # ``segment`` = ``(offset, calls)``: where this block's calls start in the assistant message (segmented batch).

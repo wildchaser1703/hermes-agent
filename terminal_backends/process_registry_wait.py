@@ -15,7 +15,7 @@ import time
 from typing import Optional
 
 from terminal_backends.process_owner import started_in_this_profile
-from tools.context import is_interrupted
+from tools.context import cap_tool_wait, is_interrupted
 
 logger = logging.getLogger("terminal_backends.process_registry")
 
@@ -28,12 +28,33 @@ def max_wait_timeout() -> int:
         return 180
 
 
+def wait_window(timeout: int | None) -> tuple[int, str | None]:
+    """Apply both limits and explain the one that actually shortened the wait."""
+    configured = max_wait_timeout()
+    requested = min(timeout, configured) if timeout is not None else configured
+    seconds = cap_tool_wait(requested)
+    if seconds < requested:
+        # The repeated-wait policy preserves the "Requested wait" prefix on promotion.
+        return seconds, f"Requested wait limited to {seconds}s by the remaining run budget"
+    if timeout is not None and timeout > configured:
+        return seconds, f"Requested wait of {timeout}s was clamped to configured limit of {configured}s"
+    return seconds, None
+
+
+def wait_advice(notifies: bool) -> str:
+    """What to do after a wait window elapses. A spent run budget rules out another wait."""
+    if not cap_tool_wait(1):
+        return " Run budget nearly exhausted: finish with this output instead of waiting again."
+    # Only the caller-facing policy knows whether an exit message can reach this turn.
+    return "" if notifies else " Poll again later or wait again for the result."
+
+
 def process_deadline_floor(args: dict) -> float | None:
     """Only ``wait`` blocks; it mirrors :meth:`ProcessRegistry.wait` — the requested window
     clamped by ``TERMINAL_TIMEOUT``, or that default when none was requested."""
     if args.get("action") != "wait":
         return None
-    max_timeout = float(max_wait_timeout())
+    max_timeout = float(cap_tool_wait(max_wait_timeout()))
     requested = args.get("timeout")
     if requested is None:
         return max_timeout

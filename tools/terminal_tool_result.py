@@ -189,6 +189,11 @@ def _error_json(error: str, *, exit_code: int = -1, status: Optional[str] = None
     return json.dumps(body, ensure_ascii=False)
 
 
+def _budget_exhausted() -> str:
+    """No time for another foreground command, even if the tool timeout is longer."""
+    return _error_json("Run budget nearly exhausted. Command not run. Finish with the output so far.", exit_code=124)
+
+
 def _stopped_before_start() -> str:
     """Result for an approved command that an explicit stop reached before it started."""
     return _error_json("The command did not run: a stop was requested before it started.",
@@ -353,7 +358,10 @@ def finalize_foreground_result(
     output = model_facing_output(command, output, returncode, effective_task_id, env_type, at_least=cut_length)
 
     exit_note = _interpret_exit_code(command, returncode)
-    failure_hint = _failure_hint(command, returncode, output, exit_note)
+    failure_hint = (
+        "Command stopped at the run budget limit. Use the partial output to finish."
+        if result.get("run_budget_timeout") else _failure_hint(command, returncode, output, exit_note)
+    )
     # cwd echo when the command changed directory (gated on the observation
     # flag so an interrupted command can't echo another session's cwd).
     changed_cwd = None
