@@ -1,0 +1,217 @@
+name: Verify Hermes run budget
+on:
+  push:
+    branches: ['verify/hermes-budget-171128']
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    env:
+      HERMES_TEST_FILE_RETRIES: '0'
+      HERMES_DISABLE_LAZY_INSTALLS: '1'
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with:
+          ref: 8dca942b999e1e000be6f3ea7571bcae18ec8e03
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify candidate and parent
+        run: |
+          test "$(git rev-parse HEAD)" = 8dca942b999e1e000be6f3ea7571bcae18ec8e03
+          test "$(git rev-parse HEAD^)" = a34e26f9481f42ca6a55c7d1e6eb214fd734d508
+          git update-ref refs/remotes/origin/main HEAD^
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          test "$(git rev-parse HEAD^{tree})" = e4ccf3a2ebd4585c38f68f1f7bc957402b5f1e08
+          test "$(git diff --name-only HEAD^ HEAD | wc -l)" -eq 11
+          git show -s --format=%B HEAD | grep -F 'Co-authored-by: AtlasOmnia'
+          git show -s --format=%B HEAD | grep -F 'Signed-off-by: Toshali Mohapatra'
+      - uses: ./.github/actions/setup-pm
+        id: deps
+        with:
+          test-environment: 'true'
+          extras: '["anthropic"]'
+      - name: Reproduce both regressions on the parent with only the new tests
+        shell: bash
+        run: |
+          sources=(agent/tool_executor.py agent/tool_executor_deadline.py terminal_backends/process_registry.py terminal_backends/process_registry_wait.py tools/context.py tools/terminal_tool.py tools/terminal_tool_result.py terminal_backends/docker.py tools/process_registry_wait_policy.py)
+          git restore --worktree --source=HEAD^ -- "${sources[@]}"
+          set +e
+          scripts/run_tests.sh tests/agent/test_run_budget.py -k 'foreground_command_leaves_time or process_wait_returns_partial_output or cold_sandbox_is_not_started or guard_cut_short' -vv > "$RUNNER_TEMP/baseline.log" 2>&1
+          rc=$?
+          set -e
+          git restore --worktree --source=HEAD -- "${sources[@]}"
+          git diff --exit-code
+          tail -n 60 "$RUNNER_TEMP/baseline.log"
+          test "$rc" -ne 0
+          grep -E '(FAILED.*foreground_command_leaves_time|foreground_command_leaves_time.*FAILED)' "$RUNNER_TEMP/baseline.log"
+          grep -E '(FAILED.*process_wait_returns_partial_output|process_wait_returns_partial_output.*FAILED)' "$RUNNER_TEMP/baseline.log"
+      - name: Run budget regressions
+        if: always() && steps.deps.outcome == 'success' && !cancelled()
+        run: |
+          git diff --exit-code
+          scripts/run_tests.sh tests/agent/test_run_budget.py -vv
+          git diff --exit-code
+      - name: Exercise real command and process wait
+        if: always() && steps.deps.outcome == 'success' && !cancelled()
+        env:
+          TERMINAL_ENV: local
+        run: |
+          export HERMES_HOME=$(mktemp -d)
+          "$HERMES_PYTHON" - <<'PY'
+          import json, time
+          from types import SimpleNamespace
+          from agent.tool_executor_deadline import with_run_budget
+          from tools.terminal_tool import terminal_tool
+          from terminal_backends.process_registry import ProcessRegistry
+          from tools.context import tool_wait_deadline
+          @with_run_budget
+          def execute(agent, f):
+              return f()
+          def check(f):
+              t = time.time()
+              result = execute(SimpleNamespace(run_budget_seconds=100, _run_budget_started_at=t - 91.6), f)
+              elapsed = time.time() - t
+              print(result, "elapsed", elapsed, flush=True)
+              assert tool_wait_deadline.get() is None
+              assert 1 <= elapsed < 9
+              return result
+          r = check(lambda: json.loads(terminal_tool("echo hello-partial && sleep 25", timeout=60)))
+          assert r["exit_code"] == 124 and "hello-partial" in r["output"]
+          assert "run budget" in r["hint"] and "Raise timeout" not in r["hint"]
+          registry = ProcessRegistry()
+          session = registry.spawn_local("echo build-partial && sleep 25", task_id="budget-smoke")
+          try:
+              r = check(lambda: registry.wait(session.id, timeout=60))
+              assert r["status"] == "timeout" and r["process_running"] and "build-partial" in r["output"]
+              assert registry.poll(session.id)["status"] == "running"
+          finally:
+              registry.kill_process(session.id)
+          PY
+      - name: Test terminal, approvals, processes and executor
+        if: always() && steps.deps.outcome == 'success' && !cancelled()
+        run: |
+          scripts/run_tests.sh tests/agent/test_turn_finite_completions.py tests/agent/test_tool_deadline_declared_floor.py tests/tools/test_terminal_foreground_timeout_cap.py tests/tools/test_process_wait_clarity.py tests/tools/test_process_wait_auto_notify.py tests/terminal_backends/test_terminal_timeout_output.py tests/tools/test_terminal_pre_guard_deadline.py tests/agent/test_run_agent_tool_execution.py tests/tools/test_process_registry.py tests/tools/test_terminal_sandbox_after_consent.py tests/tools/test_terminal_truncation_spill.py tests/tools/test_terminal_cwd_echo.py tests/tools/test_terminal_tool.py tests/tools/test_user_device_machines.py tests/tools/test_completed_process_results.py tests/tools/test_terminal_yield_to_background.py tests/terminal_backends/test_ssh_environment.py tests/terminal_backends/test_process_registry_completion_races.py tests/agent/test_tool_dispatch_evidence.py tests/agent/test_parallel_tool_incremental_persistence.py tests/agent/test_tool_call_incremental_persistence.py tests/agent/test_terminal_approval_batch.py tests/tools/test_process_registry_import_fence.py tests/agent/test_provider_id_mint_normalization.py tests/tools/test_stop_after_approval.py tests/tools/test_stop_nested_script_call.py tests/tools/test_terminal_error_redaction.py tests/tools/test_terminal_tool_exception_redaction.py tests/tools/test_terminal_spill_capped_note.py tests/agent/test_sequential_tool_interrupt.py tests/terminal_backends/test_docker_environment.py
+      - name: Exercise real Docker capture, recovery and retry timeout
+        if: always() && steps.deps.outcome == 'success' && !cancelled()
+        env:
+          HERMES_TEST_DOCKER_IMAGE: debian:13-slim
+        run: |
+          docker pull "$HERMES_TEST_DOCKER_IMAGE"
+          scripts/run_tests.sh tests/tools/test_docker_backend_real.py -k 'test_exec_runs_in_the_container_and_reports_exit_codes or test_home_survives_a_container_replacement' -vv
+          export HERMES_HOME=$(mktemp -d)
+          "$HERMES_PYTHON" - <<'PY'
+          import os, re, time, uuid, subprocess
+          from terminal_backends.docker import DockerEnvironment
+          from tools.context import tool_wait_deadline
+          env = DockerEnvironment(image=os.environ["HERMES_TEST_DOCKER_IMAGE"], image_pinned=True,
+                                  task_id="budget-"+uuid.uuid4().hex, persist_across_processes=True)
+          try:
+              cid = env._container_id
+              assert cid and re.fullmatch("[a-f0-9]{12,64}", cid)
+              assert env.execute("echo ready", timeout=20)["returncode"] == 0
+              subprocess.run(["docker", "rm", "-f", "-v", cid], check=True, timeout=25)
+              started = time.time()
+              token = tool_wait_deadline.set(started + 8)
+              try:
+                  r = env.execute("echo docker-retry-started; sleep 25; echo docker-retry-finished", timeout=20, bounded_capture=True)
+              finally:
+                  tool_wait_deadline.reset(token)
+              elapsed = time.time()-started
+              print("Docker container changed:", cid != env._container_id, "elapsed", elapsed,
+                    "exit", r.get("returncode"), "budget", r.get("run_budget_timeout"), "output", r.get("output", "")[:400])
+              assert env._container_id and env._container_id != cid
+              assert r.get("returncode")==124 and r.get("run_budget_timeout") and r.get("hermes_timed_out")
+              assert "docker-retry-started" in r["output"] and "docker-retry-finished" not in r["output"]
+              assert elapsed < 20
+              assert env.execute("echo after-retry", timeout=10)["returncode"]==0
+          finally:
+              env.cleanup(force_remove=True)
+              assert DockerEnvironment.wait_for_all_teardowns(timeout=60)
+          PY
+      - name: Run blocking repository checks
+        if: always() && steps.deps.outcome == 'success' && !cancelled()
+        run: |
+          "$HERMES_PYTHON" scripts/check --commit HEAD --base HEAD^
+          git diff --exit-code
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        id: harbor
+        if: always() && steps.deps.outcome == 'success' && !cancelled()
+        with:
+          repository: wildchaser1703/harbor
+          path: .harbor-budget
+          ref: 553e499e6424396e22b0cb860ba30149ed2c98f6
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b
+        id: uv
+        if: always() && steps.harbor.outcome == 'success' && !cancelled()
+        with:
+          python-version: '3.13'
+          enable-cache: false
+      - name: Generate timed config from Harbor
+        id: config
+        if: always() && steps.uv.outcome == 'success' && !cancelled()
+        working-directory: .harbor-budget
+        run: |
+          test "$(git rev-parse HEAD)" = 553e499e6424396e22b0cb860ba30149ed2c98f6
+          uv run --locked --no-dev python - <<'PY'
+          import os
+          from pathlib import Path
+          from harbor.agents.installed.hermes import Hermes
+          import asyncio, json, shlex
+          from unittest.mock import AsyncMock
+          from harbor.models.agent.context import AgentContext
+          tmp = Path(os.environ["RUNNER_TEMP"])
+          os.environ["ANTHROPIC_API_KEY"] = "offline-placeholder"
+          agent = Hermes(logs_dir=tmp, model_name="anthropic/claude-sonnet-4-6", reasoning_effort="max")
+          context = AgentContext()
+          context._timeout_sec = 900
+          assert context.is_empty() and "_timeout_sec" not in context.model_dump()
+          env = AsyncMock()
+          env.exec.return_value = AsyncMock(return_code=0, stdout="", stderr="")
+          asyncio.run(agent.run("budget check", env, context))
+          commands = [c.kwargs["command"] for c in env.exec.call_args_list]
+          text = next(c for c in commands if "cat > /tmp/hermes/config.yaml" in c).split("<< 'EOF'\n")[1].split("\nEOF")[0]
+          command = next(c for c in commands if "hermes --yolo chat" in c)
+          args = shlex.split(command.split("hermes --yolo chat",1)[1].split("2>&1",1)[0])
+          (tmp/"hermes-args.json").write_text(json.dumps(["--yolo","chat",*args]))
+          print("Generated flags", args)
+          print(text)
+          Path(os.environ["RUNNER_TEMP"], "hermes-budget.yaml").write_text(text)
+          PY
+      - name: Run real Hermes command using Harbor config and arguments
+        if: always() && steps.config.outcome == 'success' && !cancelled()
+        env:
+          TERMINAL_ENV: local
+        run: |
+          export HERMES_HOME=$(mktemp -d)
+          cp "$RUNNER_TEMP/hermes-budget.yaml" "$HERMES_HOME/config.yaml"
+          "$HERMES_PYTHON" -c "from hermes_cli.main import main; main()" --version
+          "$HERMES_PYTHON" - <<'PY'
+          import json, time
+          from hermes_cli._parser import build_top_level_parser
+          from run_agent import AIAgent
+          from tests.agent.test_run_agent import _mock_tool_call, _mock_assistant_msg
+          import os
+          from pathlib import Path
+          args = json.loads(Path(os.environ["RUNNER_TEMP"], "hermes-args.json").read_text())
+          parser, _, _ = build_top_level_parser()
+          assert parser.parse_args(args).reasoning == "max"
+          agent = AIAgent(model="gpt-5.5", provider="openai", api_key="dummy",
+                          base_url="http://127.0.0.1:1/v1", quiet_mode=True, platform="cli",
+                          skip_context_files=True, skip_memory=True, enabled_toolsets=["terminal"])
+          assert agent.run_budget_seconds == 855, agent.run_budget_seconds
+          args = {"command":"echo crossing-repos && sleep 25", "timeout":60}
+          call = _mock_tool_call("terminal", json.dumps(args))
+          messages = []
+          t = time.time()
+          agent._run_budget_started_at = t - 845.5
+          agent._execute_tool_calls_sequential(_mock_assistant_msg(tool_calls=[call]), messages, "offline-budget")
+          elapsed = time.time() - t
+          output = messages[-1]["content"]
+          print("Verified Harbor 900 -> Hermes", agent.run_budget_seconds, "elapsed", elapsed, output[:550])
+          assert "crossing-repos" in output and "run budget" in output.lower() and "124" in output
+          assert 1 < elapsed < 9.5
+          PY
